@@ -1,0 +1,1153 @@
+# server.py — Mesa 1.2.1 compatible, robust config handling
+
+import os
+import yaml
+import socket
+from typing import Dict, Tuple, Iterable, Any, List
+from mesa.visualization.modules import CanvasGrid, ChartModule, TextElement
+from mesa.visualization.ModularVisualization import ModularServer
+from mesa.visualization.UserParam import UserSettableParameter
+from env.world import CrisisModel
+from env.agents import DroneAgent, MedicAgent, TruckAgent, Survivor,HospitalAgent,FireAgent,RubbleAgent,DepotAgent
+MAP_PATH = "configs/map_small.yaml"
+SEED = 42
+CANVAS_W = 1000
+CANVAS_H = 1000
+
+
+# ---------------- Port utilities ----------------
+
+def is_port_available(port: int) -> bool:
+    """Check if a port is available for use."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', port))
+            return True
+    except OSError:
+        return False
+
+
+def find_available_port(start_port: int = 8521, max_attempts: int = 100) -> int:
+    """Find an available port starting from start_port."""
+    for port in range(start_port, start_port + max_attempts):
+        if is_port_available(port):
+            return port
+    raise RuntimeError(f"Could not find an available port in range {start_port}-{start_port + max_attempts}")
+
+
+# ---------------- Portrayal ----------------
+
+def agent_portrayal(agent):
+    if agent is None:
+        return
+    agent_type = agent.__class__.__name__
+    portrayal = {}
+
+    # Mobile Agents
+    if isinstance(agent, DroneAgent):
+        # Cyan triangle pointing up
+        portrayal = {
+            "Shape": "circle",
+            "r": 0.8,
+            "Color": "#00bcd4",  # Cyan
+            "Filled": "true",
+            "text": "🚁",
+            "text_color": "white",
+            "Layer": 3
+        }
+        # Add battery indicator if available
+        if hasattr(agent, 'battery'):
+            battery_pct = getattr(agent, 'battery', 100) / 100.0
+            if battery_pct < 0.3:
+                portrayal["Color"] = "#ff5722"  # Red for low battery
+            elif battery_pct < 0.6:
+                portrayal["Color"] = "#ff9800"  # Orange for medium battery
+
+    elif isinstance(agent, MedicAgent):
+        # Green circle, darker when carrying survivor
+        carrying = getattr(agent, "carrying", False)
+        portrayal = {
+            "Shape": "circle",
+            "r": 0.8,
+            "text": "🚑",
+            "text_color": "white",
+            "Color": "#1e8449" if carrying else "#2ecc71",  # Dark green if carrying
+            "Filled": "true",
+            "Layer": 3
+        }
+
+    elif isinstance(agent, TruckAgent):
+        # Blue rectangle
+        portrayal = {
+            "Shape": "rect",
+            "w": 0.9,
+            "h": 0.9,
+            "text": "🛻",
+            "text_color": "white",
+            "Color": "#3498db",  # Blue
+            "Filled": "true",
+            "Layer": 3
+        }
+
+    elif isinstance(agent, Survivor):
+        # Yellow circle, red if injured/dying
+        health = getattr(agent, 'health', 100)
+        is_picked = getattr(agent, '_picked', False)
+        is_dead = getattr(agent, '_dead', False)
+        
+        if is_dead:
+            emoji = "💀"
+            color = "#8b0000"  # Dark red for dead
+        elif health < 30:
+            emoji = "🚩"
+            color = "#dc3545"  # Red for critical
+        elif is_picked:
+            emoji = "🩹"
+            color = "#fd7e14"  # Orange when being carried
+        else:
+            emoji = "🤕"
+            color = "#ffc107"  # Yellow for normal
+            
+        portrayal = {
+            "Shape": "circle",
+            "r": 0.6,
+            "text": emoji,
+            "text_color": "black",
+            "Color": color,
+            "Filled": "true",
+            "Layer": 2
+        }
+
+    # Static Infrastructure
+    elif agent_type in ["Hospital", "HospitalAgent"]:
+        # Red cross
+        portrayal = {
+            "Shape": "rect",
+            "w": 0.9,
+            "h": 0.9,
+            "Color": "#e74c3c",  # Red
+            "Filled": "true",
+            "Layer": 1,
+            "text": "➕",
+            "text_color": "white"
+        }
+
+    elif agent_type in ["Fire", "FireAgent"]:
+        # Orange/red flame-like circle
+        intensity = getattr(agent, 'intensity', 50)
+        if intensity > 70:
+            color = "#ff0000"  # Bright red for intense fire
+        elif intensity > 40:
+            color = "#ff4500"  # Orange-red
+        else:
+            color = "#ff8c00"  # Orange
+            
+        size = min(0.9, 0.4 + intensity/200.0)  # Size varies with intensity
+        portrayal = {
+            "Shape": "circle",
+            "r": size,
+            "Color": color,
+            "text": "🔥",
+            "text_color": "white",
+            "Filled": "true",
+            "Layer": 1
+        }
+
+    elif agent_type in ["Rubble", "RubbleAgent"]:
+        # Brown/gray square for debris
+        portrayal = {
+            "Shape": "rect",
+            "w": 0.7,
+            "h": 0.7,
+            "Color": "#8d6e63",
+            "text": "🪨",
+            "text_color": "white",
+            "Filled": "true",
+            "Layer": 1
+        }
+
+    elif agent_type in ["Depot", "DepotAgent"]:
+        # Green diamond/square for supply depot
+        portrayal = {
+            "Shape": "rect",
+            "w": 0.9,
+            "h": 0.9,
+            "Color": "#4caf50",
+            "text": "📦",
+            "text_color": "white",
+            "Filled": "true",
+            "Layer": 1
+        }
+
+    # Fallback for unknown agents
+    else:
+        portrayal = {
+            "Shape": "circle",
+            "r": 0.5,
+            "Color": "#95a5a6",  # Gray
+            "text": "?",
+            "text_color": "white",
+            "Filled": "true",
+            "Layer": 1
+        }
+
+    return portrayal
+
+
+# ---------------- Config helpers ----------------
+
+def load_cfg(path: str) -> Dict:
+    if not os.path.exists(path):
+        # No YAML — run with an empty config
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def _iter_points_from_cfg(cfg: Dict) -> Iterable[Tuple[int, int]]:
+    """Yield all (x,y) points referenced in the cfg to infer bounds."""
+    depot = cfg.get("depot")
+    if isinstance(depot, (list, tuple)) and len(depot) == 2:
+        yield (int(depot[0]), int(depot[1]))
+
+    for key in ("hospitals", "rubble", "initial_fires", "buildings"):
+        for item in cfg.get(key, []) or []:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                yield (int(item[0]), int(item[1]))
+
+    for s in (cfg.get("survivors_list") or []):
+        if isinstance(s, dict) and "pos" in s and isinstance(s["pos"], (list, tuple)) and len(s["pos"]) == 2:
+            yield (int(s["pos"][0]), int(s["pos"][1]))
+        elif isinstance(s, (list, tuple)) and len(s) == 2:
+            yield (int(s[0]), int(s[1]))
+
+
+def infer_grid_size(cfg: Dict, default: Tuple[int, int] = (20, 20)) -> Tuple[int, int]:
+    """Determine (width, height) from cfg, supporting multiple schema variants."""
+    grid = cfg.get("grid") or {}
+    if isinstance(grid, dict) and "w" in grid and "h" in grid:
+        return int(grid["w"]), int(grid["h"])
+
+    if "width" in cfg and "height" in cfg:
+        return int(cfg["width"]), int(cfg["height"])
+
+    max_x = max_y = -1
+    for (x, y) in _iter_points_from_cfg(cfg):
+        if x > max_x: max_x = x
+        if y > max_y: max_y = y
+    if max_x >= 0 and max_y >= 0:
+        return max_x + 1, max_y + 1
+
+    return default
+
+
+# ---------------- UI panels ----------------
+
+class CrisisStatsElement(TextElement):
+
+    def __init__(self):
+        super().__init__()
+
+    def render(self, model):
+        # Get survivor statistics
+        survivors_on_map = sum(
+            1 for a in model.schedule.agents
+            if a.__class__.__name__ == "Survivor"
+            and not getattr(a, "_picked", False)
+            and not getattr(a, "_dead", False)
+        )
+
+        survivors_carried = sum(
+            1 for a in model.schedule.agents
+            if a.__class__.__name__ == "MedicAgent" and getattr(a, "carrying", False)
+        )
+
+        survivors_in_queue = sum(len(q) for q in getattr(model, "hospital_queues", {}).values())
+        rescued = getattr(model, 'rescued', 0)
+        deaths = getattr(model, 'deaths', 0)
+        
+        # Get emergency statistics
+        active_fires = sum(1 for a in model.schedule.agents if "Fire" in a.__class__.__name__)
+        active_rubble = sum(1 for a in model.schedule.agents if "Rubble" in a.__class__.__name__)
+        fires_extinguished = getattr(model, 'fires_extinguished', 0)
+        rubble_cleared = getattr(model, 'rubble_cleared', 0)
+        battery_recharges = getattr(model, 'battery_recharges', 0)
+        hospital_overflow_events = getattr(model, 'hospital_overflow_events', 0)
+        
+        # Get agent counts
+        drones = sum(1 for a in model.schedule.agents if isinstance(a, DroneAgent))
+        medics = sum(1 for a in model.schedule.agents if isinstance(a, MedicAgent))
+        trucks = sum(1 for a in model.schedule.agents if isinstance(a, TruckAgent))
+        
+        # Status info
+        is_terminated = getattr(model, 'terminated', False)
+        termination_reason = getattr(model, 'termination_reason', '')
+        current_tick = getattr(model.schedule, 'steps', 0)
+        
+        # Calculate rates
+        total_survivors = survivors_on_map + survivors_carried + survivors_in_queue + rescued + deaths
+        rescue_rate = (rescued / total_survivors * 100) if total_survivors > 0 else 0
+        mortality_rate = (deaths / total_survivors * 100) if total_survivors > 0 else 0
+        
+        status_text = f"TERMINATED: {termination_reason}" if is_terminated else "RUNNING"
+        
+        return f"""
+        <div style="font-family: Times-New-Roman, sans-serif; background: #c074ff; padding: 15px; border-radius: 8px; margin: 10px 0;">
+            <h3 style="color: #ffffff; margin: 0 0 15px 0;">🚨 CrisisSim Dashboard - Tick {current_tick}</h3>
+            <div style="color: {'#dc3545' if is_terminated else '#28a745'}; font-weight: bold; margin-bottom: 15px;">
+                Status: {status_text}
+            </div>
+            
+            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 15px; margin-bottom: 15px;">
+                <div style="background: white; padding: 12px; border-radius: 6px; border-left: 4px solid #01ff73;">
+                    <h4 style="margin: 0 0 8px 0; color: #01ff73;">👥 Survivors ({total_survivors})</h4>
+                    <div style="font-size: 13px; line-height: 1.6;">
+                        🟡 On Map: {survivors_on_map}<br>
+                        🟠 Being Carried: {survivors_carried}<br>
+                        ⏳ Hospital Queue: {survivors_in_queue}<br>
+                        ✅ Rescued: <span style="color: #28a745;">{rescued}</span><br>
+                        💀 Deaths: <span style="color: #dc3545;">{deaths}</span>
+                    </div>
+                </div>
+                
+                <div style="background: white; padding: 12px; border-radius: 6px; border-left: 4px solid #fd7e14;">
+                    <h4 style="margin: 0 0 8px 0; color: #fd7e14;">🔥 Emergency Response</h4>
+                    <div style="font-size: 13px; line-height: 1.6;">
+                        🔥 Fires Extinguished: {fires_extinguished}<br>
+                        🔥 Active Fires: <span style="color: #dc3545;">{active_fires}</span><br>
+                        🧱 Rubble Cleared: {rubble_cleared}<br>
+                        🧱 Active Rubble: <span style="color: #6c757d;">{active_rubble}</span><br>
+                        ⚠️ Hospital Overflows: {hospital_overflow_events}
+                    </div>
+                </div>
+                
+                <div style="background: white; padding: 12px; border-radius: 6px; border-left: 4px solid #030000;">
+                    <h4 style="margin: 0 0 8px 0; color: #030000;">🤖 Agent Fleet</h4>
+                    <div style="font-size: 13px; line-height: 1.6;">
+                        🚁 Drones: {drones}<br>
+                        🚑 Medics: {medics}<br>
+                        🚒 Trucks: {trucks}<br>
+                        🔋 Recharges: {battery_recharges}
+                    </div>
+                </div>
+            </div>
+            
+            <div style="text-align: center; font-size: 12px; color: #ffffff; border-top: 1px solid #dee2e6; padding-top: 10px;">
+                Rescue Rate: {rescue_rate:.1f}% | Mortality Rate: {mortality_rate:.1f}%
+            </div>
+        </div>
+        """
+
+# f"Total survivors: {total}"
+class LegendElement(TextElement):
+    def __init__(self):
+        super().__init__()
+
+    def render(self, model):
+        return """
+        <div style="font-family: Arial, sans-serif; background: #d86793; padding: 15px; border-radius: 8px; margin: 10px 0;">
+            <h3 style="color: #ffffff; margin: 0 0 15px 0;">📋 Entity Legend</h3>
+            
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+                <div>
+                    <h4 style="color: #ffffff; margin: 0 0 10px 0; font-size: 14px;">🚨 Response Agents</h4>
+                    <div style="color: #ffffff;font-size: 12px; line-height: 1.8;">
+                        <div><strong>🚁 Drone</strong> - Reconnaissance (cyan, battery indicator)</div>
+                        <div><strong>🚑 Medic</strong> - Survivor rescue (green, darker when carrying)</div>
+                        <div><strong>🛻 Fire Truck</strong> - Fire suppression & rubble clearing (blue)</div>
+                    </div>
+                </div>
+                
+                <div>
+                    <h4 style="color: #ffffff; margin: 0 0 10px 0; font-size: 14px;">🏥 Infrastructure & Hazards</h4>
+                    <div style="color: #ffffff;font-size: 12px; line-height: 1.8;">
+                        <div><strong>➕ Hospital</strong> - Medical treatment facility (red)</div>
+                        <div><strong>📦 Depot</strong> - Supply & recharge station (green)</div>
+                        <div><strong>🔥 Fire</strong> - Active fire hazard (orange/red, size varies)</div>
+                        <div><strong>🪨 Rubble</strong> - Debris blocking paths (brown)</div>
+                    </div>
+                </div>
+            </div>
+            
+            <div style="margin-top: 15px; padding-top: 15px; border-top: 1px solid #dee2e6;">
+                <h4 style="color: #ffffff; margin: 0 0 10px 0; font-size: 14px;">👥 Survivors</h4>
+                <div style="color: #ffffff;display: flex; gap: 15px; flex-wrap: wrap; font-size: 12px;">
+                    <div><strong>🤕</strong> Normal (healthy)</div>
+                    <div><strong>🩹</strong> Being Rescued</div>
+                    <div><strong>🚩</strong> Critical Health</div>
+                    <div><strong>💀</strong> Deceased</div>
+                </div>
+            </div>
+        </div>
+        """
+
+# ---------------- Launch ----------------
+
+def launch(port: int = 8521):
+    try:
+        # Find an available port
+        if not is_port_available(port):
+            original_port = port
+            port = find_available_port(port)
+            print(f"⚠️  Port {original_port} is busy, using port {port} instead")
+        
+        # Load configuration
+        cfg = load_cfg(MAP_PATH)
+        width, height = infer_grid_size(cfg, default=(20, 20))
+        
+        # Create visualization elements
+        grid = CanvasGrid(agent_portrayal, width, height, 500, 500)
+        
+        # Create chart modules for tracking metrics
+        rescue_chart = ChartModule([
+            {"Label": "Rescued", "Color": "#28a745"},
+            {"Label": "Deaths", "Color": "#dc3545"}
+        ], data_collector_name="datacollector")
+        
+        emergency_chart = ChartModule([
+            {"Label": "Fires Extinguished", "Color": "#fd7e14"},
+            {"Label": "Rubble Cleared", "Color": "#6c757d"},
+            {"Label": "Battery Recharges", "Color": "#17a2b8"}
+        ], data_collector_name="datacollector")
+        
+        # Create text elements
+        stats_element = CrisisStatsElement()
+        legend_element = LegendElement()
+        
+        # Model parameters
+        model_params = {
+            "width": UserSettableParameter("slider", "Grid Width", width, 10, 50, 1),
+            "height": UserSettableParameter("slider", "Grid Height", height, 10, 50, 1),
+            "rng_seed": UserSettableParameter("slider", "Random Seed", SEED, 1, 1000, 1)
+        }
+        
+        # Create model constructor
+        def model_constructor(**params):
+            return CrisisModel(
+                width=params.get("width", width),
+                height=params.get("height", height),
+                rng_seed=params.get("rng_seed", SEED),
+                config=cfg,
+                render=True
+            )
+        
+        # Create and launch server
+        server = ModularServer(
+            model_constructor,
+            [stats_element, grid, legend_element, rescue_chart, emergency_chart],
+            "CrisisSim - Enhanced Disaster Response Simulation",
+            model_params
+        )
+        
+        print(f"🚀 Starting CrisisSim Enhanced GUI (Mesa 1.2.1) at http://127.0.0.1:{port}")
+        print(f"📊 Features: Enhanced stats, comprehensive legend, interactive charts")
+        print(f"🛑 Press Ctrl+C to stop")
+        
+        server.port = port
+        server.launch()
+        
+    except KeyboardInterrupt:
+        print("\n✅ CrisisSim GUI stopped by user")
+    except RuntimeError as e:
+        print(f"❌ Error: {e}")
+        print("💡 Try closing other applications using network ports or restart your terminal")
+    except Exception as e:
+        print(f"❌ Unexpected error: {e}")
+        print("💡 Check if all dependencies are installed and configuration files exist")
+
+
+if __name__ == "__main__":
+    launch(port=8522)  # different port to avoid conflicts
+
+    ____________________________________________________________________________________
+    World.py
+\
+from mesa import Model
+from mesa.space import MultiGrid
+from mesa.time import SimultaneousActivation
+from mesa.datacollection import DataCollector
+import random
+from collections import deque
+from .agents import DroneAgent, MedicAgent, TruckAgent, Survivor
+from env.agents import Survivor, MedicAgent
+
+from .dynamics import spread_fires, trigger_aftershocks
+
+CELL_ROAD = "road"
+CELL_BUILDING = "building"
+CELL_RUBBLE = "rubble"
+CELL_FIRE = "fire"
+CELL_HOSPITAL = "hospital"
+CELL_DEPOT = "depot"
+CELL_EMPTY = "empty"
+
+class CrisisModel(Model):
+    """
+    Mesa model containing the world grid, agents, and per-tick dynamics.
+    Reasoning/planning is orchestrated by main.py; this model exposes helpers
+    to summarize state and to apply per-tick plans.
+    """
+    def __init__(self, width, height, rng_seed=42, config=None, render=False):
+        super().__init__()
+        self.random = random.Random(rng_seed)
+        self.width = width
+        self.height = height
+        self.grid = MultiGrid(width, height, torus=False)
+        self.schedule = SimultaneousActivation(self)
+        self.render = render
+        self.running = True
+        self.total_survivors = None  # will compute first step
+    
+        # Params
+        self.p_fire_spread = 0.15
+        self.p_aftershock = 0.02
+        self.hospital_service_rate = 2  # patients per tick per hospital
+        self.hospital_queues = {}  # {(x,y): [survivor_ids...]}
+        # Timing / rescue-time tracking
+        self.time = 0                      # simulation ticks since start
+        self._rescue_times = []            # list of tick-times when survivors get admitted
+        self.avg_rescue_time = 0.0         # rolling average (in ticks)
+
+        # Metrics (some are placeholders for extension)
+        self.rescued = 0
+        self.deaths = 0
+        self.fires_extinguished = 0
+        self.roads_cleared = 0
+        self.energy_used = 0
+        self.tool_calls = 0
+        self.invalid_json = 0
+        self.replans = 0
+        self.hospital_overflow_events = 0
+
+        # Map
+        self.cell_types = [[CELL_EMPTY for _ in range(width)] for _ in range(height)]
+        self._init_from_config(config or {})
+
+        # Agents
+        self._spawn_initial_agents()
+        self._place_survivors(config.get("survivors", 10))
+        # Cache how many survivors were spawned at start (fallback to None if types differ)
+        try:
+            self.total_survivors = sum(1 for a in self.schedule.agents if isinstance(a, Survivor))
+        except Exception:
+            self.total_survivors = None  # we'll infer on the first step if needed
+
+        # DataCollector
+        self.datacollector = DataCollector(model_reporters={
+            "rescued": "rescued",
+            "deaths": "deaths",
+            "fires_extinguished": "fires_extinguished",
+            "roads_cleared": "roads_cleared",
+            "energy_used": "energy_used",
+            "tool_calls": "tool_calls",
+            "invalid_json": "invalid_json",
+            "replans": "replans",
+            "hospital_overflow_events": "hospital_overflow_events",
+        })
+
+        # Plan from planner applied each tick
+        self.pending_commands = []  # list of {"agent_id": str, "type": "move|act", ...}
+
+    def _init_from_config(self, cfg):
+        W, H = self.width, self.height
+        # Default: everything road except explicit types
+        for y in range(H):
+            for x in range(W):
+                self.cell_types[y][x] = CELL_ROAD
+
+        def set_cell(x, y, val):
+            if 0 <= x < W and 0 <= y < H:
+                self.cell_types[y][x] = val
+
+        depot = cfg.get("depot", [1,1])
+        set_cell(depot[0], depot[1], CELL_DEPOT)
+        self.depot = tuple(depot)
+
+        for h in cfg.get("hospitals", []):
+            set_cell(h[0], h[1], CELL_HOSPITAL)
+            self.hospital_queues[tuple(h)] = []
+
+        for r in cfg.get("rubble", []):
+            set_cell(r[0], r[1], CELL_RUBBLE)
+
+        for f in cfg.get("initial_fires", []):
+            set_cell(f[0], f[1], CELL_FIRE)
+
+        for b in cfg.get("buildings", []):
+            if isinstance(b, list) and len(b) == 2 and all(isinstance(v, int) for v in b):
+                set_cell(b[0], b[1], CELL_BUILDING)
+
+    def _spawn_initial_agents(self):
+        # 1 drone, 2 medics, 1 truck to start (tweak as desired)
+        d = DroneAgent(self.next_id(), self, battery_max=80)
+        m1 = MedicAgent(self.next_id(), self)
+        m2 = MedicAgent(self.next_id(), self)
+        t = TruckAgent(self.next_id(), self, mode="water", water_max=30, tools_max=10)
+
+        for a in (d, m1, m2, t):
+            self.schedule.add(a)
+            self.grid.place_agent(a, self.depot)
+
+    def _place_survivors(self, n):
+        placed = 0
+        attempts = 0
+        while placed < n and attempts < n*50:
+            x = self.random.randrange(self.width)
+            y = self.random.randrange(self.height)
+            ct = self.cell_types[y][x]
+            if ct in (CELL_BUILDING, CELL_RUBBLE, CELL_ROAD, CELL_EMPTY):
+                s = Survivor(self.next_id(), self, life_deadline=self.random.randint(120, 260))
+                self.schedule.add(s)
+                self.grid.place_agent(s, (x, y))
+                placed += 1
+            attempts += 1
+
+    # ----------------- Per-tick orchestration -----------------
+    def set_plan(self, commands):
+        """Accept list of per-agent command dicts generated by planner."""
+        self.pending_commands = commands or []
+    def step(self):
+        """Apply pending plan, update dynamics, and collect metrics."""
+        # --- Apply planner commands to agents for this tick ---
+
+        # --- AUTO-PLAN in GUI mode ---
+        if getattr(self, "render", False):
+            try:
+                from reasoning.react import mock_react_with_tools
+            except Exception:
+                mock_react_with_tools = None
+
+            if mock_react_with_tools is not None:
+                # export a context dict like the one used in headless runs
+                ctx = self.export_state() if hasattr(self, "export_state") else {
+                    "grid": {"w": self.width, "h": self.height},
+                    "depot": list(self.depot),
+                    "agents": [
+                        {
+                            "id": str(a.unique_id),
+                            "kind": getattr(a, "kind", "unknown"),
+                            "pos": list(a.pos),
+                            "battery": getattr(a, "battery", None),
+                            "water": getattr(a, "water", None),
+                            "tools": getattr(a, "tools", None),
+                            "carrying": getattr(a, "carrying", False),
+                        }
+                        for a in self.schedule.agents
+                    ],
+                    "hospitals": [{"pos": list(k)} for k in self.hospital_queues.keys()],
+                    "fires": [
+                        [x, y] for y in range(self.height) for x in range(self.width)
+                        if self.cell_type(x, y) == "fire" or self.cell_type(x, y) == CELL_FIRE
+                    ],
+                    "rubble": [
+                        [x, y] for y in range(self.height) for x in range(self.width)
+                        if self.cell_type(x, y) == "rubble" or self.cell_type(x, y) == CELL_RUBBLE
+                    ],
+                    "survivors": [
+                        {"id": str(a.unique_id), "pos": list(a.pos), "deadline": getattr(a, "deadline", 999)}
+                        for a in self.schedule.agents if a.__class__.__name__ == "Survivor"
+                    ],
+                }
+                plan = mock_react_with_tools(ctx)
+                self.pending_commands = plan.get("commands", [])
+        # --- end auto-plan block ---
+
+        # existing code that maps self.pending_commands to each agent, then:
+        # self.schedule.step()
+        # spread_fires / trigger_aftershocks / hospital queues / removals / datacollector
+
+        self.time += 1
+        cmd_map = {}
+        for cmd in self.pending_commands:
+            aid = cmd.get("agent_id")
+            if aid is not None:
+                cmd_map[aid] = cmd
+        for agent in self.schedule.agents:
+            if hasattr(agent, "set_command"):
+                acmd = cmd_map.get(str(agent.unique_id))
+                agent.set_command(acmd)
+
+        # --- Run one scheduler cycle (SimultaneousActivation: step() then advance()) ---
+        self.schedule.step()
+
+        # --- World dynamics (fires, aftershocks) ---
+        fe = spread_fires(self)
+        self.fires_extinguished += fe.get("extinguished", 0)
+        ac = trigger_aftershocks(self)
+        self.roads_cleared += ac.get("roads_cleared", 0)
+
+        # --- Hospital service (queues -> rescued) ---
+        self._process_hospital_queues()
+
+        # === DEFERRED REMOVALS ===
+        # Remove survivors that were picked up (flagged) or died this tick.
+        to_remove = []
+        for a in list(self.schedule.agents):
+            if isinstance(a, Survivor):
+                if getattr(a, "_dead", False):
+                    self.deaths += 1
+                    to_remove.append(a)
+                elif getattr(a, "_picked", False):
+                    to_remove.append(a)
+        for a in to_remove:
+            try:
+                self.grid.remove_agent(a)
+            except Exception:
+                pass
+            try:
+                self.schedule.remove(a)
+            except Exception:
+                pass
+        # === end deferred removals ===
+
+        # --- Metrics collection ---
+        self.datacollector.collect(self)
+
+        # --- Clear the applied plan for next tick ---
+        self.pending_commands = []
+        # --- Stop conditions ---
+        # a) stop if no survivors remain (rescued + deaths = total)
+        total_spawned = getattr(self, "total_survivors", None)
+        # compute total once
+        if self.total_survivors is None:
+            self.total_survivors = (
+                sum(1 for a in self.schedule.agents if a.__class__.__name__ == "Survivor")
+                + sum(len(q) for q in self.hospital_queues.values())
+                + sum(1 for a in self.schedule.agents if a.__class__.__name__ == "MedicAgent" and getattr(a, "carrying", False))
+                + self.rescued + self.deaths
+            )
+
+        # stop when all survivors resolved
+        # if self.rescued + self.deaths >= self.total_survivors:
+            # self.running = False
+
+        # or stop at a cap to mirror CLI ticks
+        # MAX_TICKS = 300
+        # if self.time >= MAX_TICKS:
+            # self.running = False
+
+
+    def _process_hospital_queues(self):
+        """
+        Each tick, every hospital serves up to `hospital_service_rate` survivors (FIFO).
+        Records time-to-admission in ticks and updates avg_rescue_time.
+        """
+        rate = int(self.hospital_service_rate) if self.hospital_service_rate is not None else 0
+        for hpos, q in self.hospital_queues.items():
+            served = 0
+            while q and served < rate:
+                _sid = q.pop(0)  # FIFO list
+                self.rescued += 1
+                # record this admission time (ticks since start)
+                self._rescue_times.append(self.time)
+                # update rolling average
+                self.avg_rescue_time = (
+                    sum(self._rescue_times) / float(len(self._rescue_times))
+                )
+                served += 1
+            if len(q) > 10:
+                self.hospital_overflow_events += 1
+
+
+
+    def summarize_state(self):
+        agents = []
+        for a in self.schedule.agents:
+            if hasattr(a, "kind"):
+                agents.append({
+                    "id": str(a.unique_id),
+                    "kind": a.kind,
+                    "pos": list(a.pos) if hasattr(a, "pos") else None,
+                    "battery": getattr(a, "battery", None),
+                    "water": getattr(a, "water", None),
+                    "tools": getattr(a, "tools", None),
+                    "carrying": getattr(a, "carrying", False),
+                })
+        hospitals = [{"pos": list(pos), "queue_len": len(q)} for pos, q in self.hospital_queues.items()]
+        fires, rubble, survivors = [], [], []
+        for y in range(self.height):
+            for x in range(self.width):
+                ct = self.cell_types[y][x]
+                if ct == CELL_FIRE: fires.append([x,y])
+                if ct == CELL_RUBBLE: rubble.append([x,y])
+        for a in self.schedule.agents:
+            if isinstance(a, Survivor):
+                survivors.append({"id": str(a.unique_id), "pos": list(a.pos), "deadline": a.life_deadline})
+
+        return {
+            "grid": {"w": self.width, "h": self.height},
+            "depot": list(self.depot),
+            "agents": agents,
+            "hospitals": hospitals,
+            "fires": fires,
+            "rubble": rubble,
+            "survivors": survivors
+        }
+
+    def hospital_queue_state(self):
+        return {
+            "queues": [{"hospital": list(k), "len": len(v)} for k,v in self.hospital_queues.items()],
+            "service_rate": self.hospital_service_rate
+        }
+
+    # def add_to_hospital_queue(self, pos, survivor_id):
+    #     if tuple(pos) in self.hospital_queues:
+    #         self.hospital_queues[tuple(pos)].append(survivor_id)
+
+    def cell_type(self, x, y):
+        if 0 <= x < self.width and 0 <= y < self.height:
+            return self.cell_types[y][x]
+        return None
+    def add_to_hospital_queue(self, pos, survivor_id: str):
+        """
+        Enqueue a survivor at the hospital located at `pos` (x,y).
+        If the exact pos is not a hospital key, fallback to the nearest hospital.
+        """
+        key = tuple(pos)
+        if key not in self.hospital_queues:
+            # fallback to nearest hospital by Manhattan distance
+            if not self.hospital_queues:
+                return
+            px, py = key
+            nearest = min(
+                self.hospital_queues.keys(),
+                key=lambda hp: abs(hp[0] - px) + abs(hp[1] - py)
+            )
+            key = nearest
+        self.hospital_queues[key].append(str(survivor_id))
+
+
+    def _process_hospital_queues(self):
+        """
+        Each tick, every hospital serves up to `hospital_service_rate` survivors (FIFO).
+        Increments self.rescued and optionally tracks overflow.
+        """
+        rate = int(self.hospital_service_rate) if self.hospital_service_rate is not None else 0
+        for hpos, q in self.hospital_queues.items():
+            served = 0
+            while q and served < rate:
+                _sid = q.pop(0)  # FIFO list
+                self.rescued += 1
+                served += 1
+            if len(q) > 10:
+                self.hospital_overflow_events += 1
+
+
+        def is_blocked(self, x, y):
+            return self.cell_type(x,y) in (CELL_FIRE, CELL_RUBBLE, CELL_BUILDING)
+
+import yaml, os
+
+def load_map_config(path: str):
+    """
+    Load a YAML map config and return it as a Python dict.
+    """
+    with open(path, "r") as f:
+        return yaml.safe_load(f)
+
+///////////////////////////////////////////////////////
+Agent.py
+# env/agents.py
+
+from mesa import Agent
+
+class BaseAgent(Agent):
+    def __init__(self, unique_id, model, pos=None):
+        super().__init__(unique_id, model)
+        self.pos = pos
+        self.command = None
+
+    def set_command(self, cmd):
+        """
+        Sets the command for the agent for the current tick.
+        The command should come directly from the LLM planner.
+        """
+        self.command = cmd
+
+    def step(self):
+        """
+        Executes the command received from the LLM planner.
+        No decision logic here; simply attempts to execute the commanded action.
+        """
+        if not self.command:
+            return
+
+        command_type = self.command.get("type")
+        
+        if command_type == "move":
+            to = tuple(self.command.get("to", self.pos))
+            if self.model.grid.out_of_bounds(to) is False:
+                # Pre-condition check: Can this agent move through rubble?
+                # Only trucks can move through rubble (or clear it).
+                if not isinstance(self, TruckAgent):
+                    agents_at_target = self.model.grid.get_cell_list_contents(to)
+                    if any(isinstance(a, RubbleAgent) for a in agents_at_target):
+                        # Agent cannot move through rubble, command failed to execute.
+                        # The LLM needs to learn this through observations.
+                        return 
+                
+                # Execute move
+                self.model.grid.move_agent(self, to)
+                self.pos = to  # Update agent's internal pos after moving
+                
+                # Battery drain for drones after movement
+                if isinstance(self, DroneAgent):
+                    if self.battery > 0:
+                        self.battery = max(0, self.battery - 1)
+                    else:
+                        # Drone out of battery, cannot move.
+                        # LLM should observe this and command recharge.
+                        pass 
+                        
+        elif command_type == "act":
+            self._do_act(self.command)
+
+    def advance(self):
+        # with SimultaneousActivation, we separate state commit here if needed
+        pass
+
+    def _do_act(self, cmd):
+        """
+        Placeholder for agent-specific actions.
+        Subclasses implement their specific actions.
+        """
+        pass
+
+class Survivor(BaseAgent):
+    def __init__(self, unique_id, model, pos=None, health=100, life_deadline=200):
+        super().__init__(unique_id, model, pos)
+        self.health = health
+        self.life_deadline = life_deadline
+        self._picked = False  # Flagged by MedicAgent when picked up
+        self._dead = False    # Set when health/deadline expires
+
+    def step(self):
+        """
+        Survivors passively lose health and approach their deadline.
+        No LLM commands directly control survivors.
+        """
+        if not self._picked and not self._dead:
+            self.life_deadline -= 1
+            self.health = max(0, self.health - 0.5) # Health deteriorates over time
+            if self.life_deadline <= 0 or self.health <= 0:
+                self._dead = True
+
+    def advance(self):
+        pass
+
+class MedicAgent(BaseAgent):
+    kind = "medic"
+    def __init__(self, unique_id, model, pos=None, speed_normal=1.0, speed_carrying=0.5):
+        super().__init__(unique_id, model, pos)
+        self.carrying = False
+        self.carrying_id = None # Unique ID of the survivor being carried
+        self.speed_normal = speed_normal
+        self.speed_carrying = speed_carrying
+
+    def step(self):
+        """
+        Medics execute commands, and have a slowdown when carrying.
+        The slowdown is a *mechanism* of the agent, not a *decision*.
+        """
+        if self.carrying:
+            # Implement slowdown: skip movement every other tick if carrying
+            if hasattr(self.model, 'schedule') and self.model.schedule.steps % 2 == 1:
+                # If command is 'move' and we're slowing down, don't call super().step()
+                if self.command and self.command.get("type") == "move":
+                    return 
+        super().step() # Execute BaseAgent's step, which handles the actual command
+
+    def _do_act(self, cmd):
+        """
+        Executes 'pickup_survivor' or 'drop_at_hospital' if conditions allow.
+        """
+        action = cmd.get("action_name")
+        
+        if action == "pickup_survivor":
+            # Pre-condition check for pickup:
+            # - Not already carrying
+            # - Survivor exists at current position, is not picked, and not dead
+            if not self.carrying:
+                cell_agents = self.model.grid.get_cell_list_contents([self.pos])
+                surv = next((a for a in cell_agents if isinstance(a, Survivor) and not a._picked and not a._dead), None)
+                if surv:
+                    # Execute pickup
+                    self.carrying = True
+                    self.carrying_id = surv.unique_id
+                    surv._picked = True  # Flag survivor as picked, model.step() will remove it
+
+        elif action == "drop_at_hospital":
+            # Pre-condition check for drop:
+            # - Carrying a survivor
+            # - At a hospital location
+            if self.carrying:
+                hospital_at_pos = any(isinstance(a, HospitalAgent) for a in self.model.grid.get_cell_list_contents([self.pos]))
+                if hospital_at_pos:
+                    # Execute drop
+                    self.model.add_to_hospital_queue(self.pos, str(self.carrying_id))
+                    self.carrying = False
+                    self.carrying_id = None
+
+class TruckAgent(BaseAgent):
+    kind = "truck"
+    def __init__(self, unique_id, model, pos=None, mode="water", water_max=30, tools_max=10):
+        super().__init__(unique_id, model, pos)
+        self.mode = mode # e.g., "water" for fires, could expand for "rubble"
+        self.water_max = water_max
+        self.tools_max = tools_max
+        self.water = water_max
+        self.tools = tools_max
+
+    def _do_act(self, cmd):
+        """
+        Executes 'extinguish_fire', 'clear_rubble', or 'resupply' if conditions allow.
+        """
+        action = cmd.get("action_name")
+        
+        if action == "extinguish_fire":
+            # Pre-condition check:
+            # - Has water
+            # - FireAgent at current position
+            if self.water > 0:
+                cell_agents = self.model.grid.get_cell_list_contents([self.pos])
+                fire_agent = next((a for a in cell_agents if isinstance(a, FireAgent)), None)
+                if fire_agent:
+                    # Execute extinguish
+                    fire_agent.extinguished = True
+                    self.water -= 1
+                    self.model.fires_extinguished += 1 # Update model metric
+
+        elif action == "clear_rubble":
+            # Pre-condition check:
+            # - Has tools
+            # - RubbleAgent at current position
+            if self.tools > 0:
+                cell_agents = self.model.grid.get_cell_list_contents([self.pos])
+                rubble_agent = next((a for a in cell_agents if isinstance(a, RubbleAgent)), None)
+                if rubble_agent:
+                    # Execute clear rubble
+                    rubble_agent.cleared = True
+                    self.tools -= 1
+                    self.model.roads_cleared += 1 # Update model metric
+
+        elif action == "resupply":
+            # Pre-condition check:
+            # - At a DepotAgent location
+            depot_at_pos = any(isinstance(a, DepotAgent) for a in self.model.grid.get_cell_list_contents([self.pos]))
+            if depot_at_pos:
+                # Execute resupply
+                self.water = self.water_max
+                self.tools = self.tools_max
+                # Model doesn't track truck resupplies directly; only drone battery recharges.
+                # You could add self.model.truck_resupplies += 1 if desired.
+
+class DroneAgent(BaseAgent):
+    kind = "drone"
+    def __init__(self, unique_id, model, pos=None, battery_max=80):
+        super().__init__(unique_id, model, pos)
+        self.battery_max = battery_max
+        self.battery = battery_max
+        self.kind="Drone" # Ensure this matches agent_portrayal
+
+    def step(self):
+        """
+        Drone only moves if it has battery. Battery drain is handled in BaseAgent.step()
+        for movement. No recharge logic here.
+        """
+        # If battery is 0, BaseAgent.step() (which handles movement) will not allow it to move if commanded.
+        # Battery drain on movement is handled in BaseAgent.step().
+        # Recharge is an 'act' commanded by the LLM.
+        super().step() 
+
+    def _do_act(self, cmd):
+        """
+        Executes 'recharge' if at a depot.
+        """
+        action = cmd.get("action_name")
+        if action == "recharge":
+            # Pre-condition check:
+            # - At a DepotAgent location
+            cell_agents = self.model.grid.get_cell_list_contents([self.pos])
+            depot_at_pos = any(isinstance(a, DepotAgent) for a in cell_agents)
+            if depot_at_pos:
+                # Execute recharge
+                self.battery = self.battery_max
+                self.model.battery_recharges += 1 # Update model metric
+        elif action == "explore":
+            # This is a conceptual action; actual exploration is via 'move' commands.
+            # No specific 'act' beyond movement is usually needed for exploration.
+            pass
+
+# Static Infrastructure Agents (no changes needed for decision logic)
+class HospitalAgent(BaseAgent):
+    def __init__(self, unique_id, model, pos, capacity=5):
+        super().__init__(unique_id, model, pos)
+        self.kind = "hospital"
+        self.capacity = capacity
+        self.processing_time = 3
+        self.current_patient_id = None
+        self.processing_remaining = 0
+
+    def step(self):
+        pass # HospitalAgent's main logic is in CrisisModel._process_hospital_queues
+
+    def advance(self):
+        pass
+
+class FireAgent(BaseAgent):
+    def __init__(self, unique_id, model, pos, intensity=50):
+        super().__init__(unique_id, model, pos)
+        self.kind = "fire"
+        self.intensity = intensity
+        self.extinguished = False
+
+    def step(self):
+        # Fire spread is a passive environmental dynamic, not an LLM decision.
+        # It's better placed in dynamics.py or the model's step,
+        # but if kept here, it's still an environmental process.
+        # No LLM control here.
+        # (Consider moving this to dynamics.py for cleaner separation as per project structure)
+        if not self.extinguished and self.model.random.random() < self.model.p_fire_spread: # Using model's param
+            neighbors = self.model.grid.get_neighborhood(self.pos, moore=True, include_center=False)
+            for pos in neighbors:
+                agents_at_pos = self.model.grid.get_cell_list_contents(pos)
+                if not any(isinstance(a, FireAgent) for a in agents_at_pos) and \
+                   self.model.cell_type(pos[0], pos[1]) in ("road", "building", "empty"):
+                    if self.model.random.random() < 0.3: # Chance to successfully create new fire
+                        fire_id = self.model.next_id()
+                        new_fire = FireAgent(fire_id, self.model, pos=pos, intensity=30)
+                        self.model.grid.place_agent(new_fire, pos)
+                        self.model.schedule.add(new_fire)
+                        break
+
+    def advance(self):
+        pass
+
+class RubbleAgent(BaseAgent):
+    def __init__(self, unique_id, model, pos):
+        super().__init__(unique_id, model, pos)
+        self.kind = "rubble"
+        self.cleared = False
+
+    def step(self):
+        pass
+
+    def advance(self):
+        pass
+
+class DepotAgent(BaseAgent):
+    def __init__(self, unique_id, model, pos):
+        super().__init__(unique_id, model, pos)
+        self.kind = "depot"
+
+    def step(self):
+        pass
+
+    def advance(self):
+        pass
+
+# Keep the original class names for backward compatibility if needed elsewhere
+Hospital = HospitalAgent
+Fire = FireAgent
+Rubble = RubbleAgent
+Depot = DepotAgent

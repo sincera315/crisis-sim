@@ -1,0 +1,3 @@
+1)_ I have to ensure the rubble gets removed the fire truck is working properly, the drone agent moves across the entire grid
+2)_i have to work on this that after all the people are either rescued or dead then the medic team should move back to the depot
+3)- Once all the details are done i need to move truck and drone back to depot then the scene should like stop by itself.
